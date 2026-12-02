@@ -1,0 +1,15 @@
+# Short night plan (asked 2026-11-29): early morning start, TP to casa after 5 s, afternoon there,
+# then TP to the military base at night. 15 s measured stretches (run with -SkipSeconds 3).
+start
+retries 5
+on-fail close
+freeze on
+hour 7am
+wait 5 inicio
+goto casa
+hour 5pm
+wait 15 casa
+goto base_militar
+hour 10pm
+wait 15 base_militar
+end

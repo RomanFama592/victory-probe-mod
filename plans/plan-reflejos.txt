@@ -1,0 +1,33 @@
+# Reflections plan (2026-11-30): places with glossy floors, glass and water, for the reflections' noise seen as
+# a smear when the camera moves (without ray-tracing structures, the miss program is left out and its texels
+# keep earlier frames' bytes). Each place: a still stretch, then the player walks a step twice (nudge) so the
+# camera moves, with a screenshot 1 s after each step (action-shots) and a stretch right after. Dusk, clock
+# held.
+start
+retries 5
+on-fail close
+action-shots on 1
+freeze on
+hour 8pm
+wait 5 inicio
+goto dentro_casa
+wait 12 dentro_casa
+nudge
+wait 6 dentro_casa_mov
+nudge
+wait 6 dentro_casa_mov2
+goto estacion_servicio
+wait 12 estacion
+nudge
+wait 6 estacion_mov
+nudge
+wait 6 estacion_mov2
+goto avenida
+wait 12 avenida
+nudge
+wait 6 avenida_mov
+goto casa
+wait 12 casa
+nudge
+wait 6 casa_mov
+end

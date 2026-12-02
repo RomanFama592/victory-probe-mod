@@ -1,0 +1,9 @@
+/target
+# Settings of one PC for the batch scripts.
+/tandas/config.local.ps1
+# What runs make never belongs here (screenshots, logs, reports, keys files): they go under
+# %LOCALAPPDATA%\victory\probe. These catch a copy made by mistake.
+*.bmp
+*.jpg
+*.log
+__pycache__/

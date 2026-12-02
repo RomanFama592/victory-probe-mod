@@ -1,0 +1,37 @@
+[package]
+name = "victory-probe-mod"
+description = "A mod DLL for %LOCALAPPDATA%\\victory\\mods: an F4 mod menu (teleports to saved places with their camera, the world clock) and automated, unattended test plans with screenshots and reports, driven through files; and the in-process watch tools it was found with"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A workspace of its own, so that a checkout placed inside another Cargo
+# workspace (a layer's repository) is still built on its own.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+debug = true

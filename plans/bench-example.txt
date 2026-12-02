@@ -1,0 +1,39 @@
+# victory-probe-mod test plan: an example bench. Run it with
+#   powershell -File scripts\run-plan.ps1 -Plan plans\bench-example.txt
+# or send `plan <this file>` to %LOCALAPPDATA%\victory\probe\mod.txt.
+#
+# Steps: start (first, optional), freeze on|off, hour <13 | 13:30 | 1pm | 12am>, goto <place> | goto <x> <y> <z>,
+# wait <seconds> [label], shot <name>, nudge, retries <n>, on-fail close|keep,
+# action-shots on [seconds]|off (a screenshot before and after each action),
+# end (last: the plan is done and the game is closed).
+# `#` starts a comment.
+# Before each goto the player is moved a little, and the teleport only runs
+# when the trainer says it can work, tried up to `retries` times (5 if not
+# said); a plan that gives up closes the game (`on-fail keep` leaves it
+# running). The camera turns back to where each place's looked. Each wait
+# is a measured stretch (the report gives its frame times), ended by a
+# screenshot. The plan does not start unless every place it names is saved
+# (casa, porche, salida_casa and avenida come built in for the Xbox Series
+# master build).
+
+start
+retries 5
+on-fail close
+action-shots on 5
+freeze on
+hour 12am
+goto casa
+hour 8pm
+wait 60
+goto porche
+hour 7am
+wait 60
+goto salida_casa
+hour 11pm
+wait 60
+goto avenida
+hour 1am
+wait 60
+hour 1pm
+wait 60
+end

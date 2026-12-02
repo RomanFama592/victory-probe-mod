@@ -1,0 +1,9 @@
+# short check of run-bench.ps1 (menu variants, clean close)
+start
+retries 5
+on-fail close
+freeze on
+hour 1pm
+goto casa
+wait 30 casa
+end

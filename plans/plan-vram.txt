@@ -1,0 +1,24 @@
+# VRAM plan (2026-11-30): four places, the last one a return to the first, so a run shows how the card fills,
+# how eviction lets go, and whether textures come back grey/black. Clock held at one hour so the places, not the
+# time of day, decide the numbers. Stretches of 20 s (run-bench leaves out the first 3 s), a screenshot at the
+# end of each, and action shots 5 s after each teleport.
+start
+retries 5
+on-fail close
+action-shots on 5
+freeze on
+hour 5pm
+wait 5 inicio
+goto casa
+wait 20 casa
+shot casa
+goto avenida
+wait 20 avenida
+shot avenida
+goto base_militar
+wait 20 base_militar
+shot base_militar
+goto casa
+wait 20 casa_vuelta
+shot casa_vuelta
+end

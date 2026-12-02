@@ -1,0 +1,18 @@
+# Profiling plan (2026-11-30): long still stretches in three places so a sampling window (VICTORY_PROFILE, seconds
+# from the start) falls whole inside the world: the world comes about 60-90 s after the start, and the plan ends
+# about 5 min in. Used for the CPU profile (where the submitting thread's time goes) and the diagnostics build's
+# card times by pipeline (VICTORY_GPU_TIMES). Same dusk as the reflections plan.
+start
+retries 5
+on-fail close
+action-shots on 5
+freeze on
+hour 8pm
+wait 5 inicio
+goto avenida
+wait 70 avenida
+goto casa
+wait 70 casa
+goto estacion_servicio
+wait 70 estacion
+end
