@@ -39,6 +39,10 @@
 //!   `nofall on|off`: no damage from falls only (the first of the two, for
 //!   events of the fall's type), and `health` (the player's health,
 //!   decoded, to the log);
+//! * `stamina|ammo|knockdown on|off`, `money [add <n>]`, `weapons`,
+//!   `vehicles`, `weapon give|equip <name|id>`, `spawn <name|id>`: the data
+//!   features (features.rs), each on once the build's offsets have its keys;
+//!   the calls go through `call_at_safe_point`, as the teleport does;
 //! * `status` (the state, to the log), `reload` (mod.cfg and spots.cfg);
 //! * `plan <file>`, `stop`: a test plan (plan.rs), checked whole, then run
 //!   step by step on a thread of its own, with a screenshot (shot.rs) at
@@ -65,11 +69,17 @@
 //!   when the title lowers it (for holding a plain value; the player's
 //!   health is not one: see god mode).
 //! * `tp <routine> <entity> <x> <y> <z> <safe point>`: the placing routine
-//!   with everything given, unchecked (see `run_teleport`).
+//!   with everything given, unchecked (see `run_call`); `call <routine>
+//!   [args]`: any routine with up to four arguments, unchecked.
 //! * `unwatch` (all but the respawn count), `img` (the image's base and
 //!   size), `stats`.
+//! * `scan`, `rescan`, `ptrs`, `dump` (scan.rs): values searched for in all
+//!   of the writable memory and narrowed down, pointer paths to them from
+//!   the image's globals, and memory read with what each word could be;
+//!   for what the debug registers cannot find without an address.
 //!
-//! Addresses are `img+0x1234` or `0x1d2345678`. Positions are read in the
+//! Addresses are `img+0x1234`, `0x1d2345678`, or a pointer chain from one
+//! (`img+0x1234->0x10->0x48`, game.rs). Positions are read in the
 //! title's own encoding: three local floats and, in the fourth word, two
 //! i16 sector indices of 32 m (x in the low half, y in the high half).
 //!
@@ -78,9 +88,11 @@
 
 #![cfg(windows)]
 
+mod features;
 mod game;
 mod overlay;
 mod plan;
+mod scan;
 mod shot;
 mod text;
 
@@ -273,7 +285,7 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
                 // SAFETY: on a title thread, at the start of a function the
                 // title calls between scripts; the routine and its arguments
                 // were given by the `tp` command.
-                unsafe { run_teleport() };
+                unsafe { run_call() };
             }
             continue;
         }
@@ -523,20 +535,76 @@ fn world(v: [f32; 3]) -> [u32; 4] {
 /// nine flags), called with the flags its respawn uses.
 type PlaceRoutine = unsafe extern "system" fn(u64, *const World, u8, u8, u8, u8, u8, u8, u8, u8, u8) -> u64;
 
-unsafe fn run_teleport() {
+/// The pending call is a plain one (`call_routine`), not the placing routine.
+static CALL_PLAIN: AtomicBool = AtomicBool::new(false);
+/// Its four arguments ([`POS_ARG`]: a pointer to `TP_POS` as a [`World`]).
+static CALL_ARGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// What it returned.
+static CALL_RET: AtomicU64 = AtomicU64::new(0);
+/// An argument standing for a pointer to the call's world position.
+const POS_ARG: u64 = 0xffff_fffe_0000_0001;
+
+/// Calls `f` with four arguments, each in both its integer register and
+/// its vector register (the Windows x64 convention passes a float in the
+/// vector register of its place, so a routine reads each where it looks).
+/// The stack is 16-byte aligned on entry (the asm! rule), and 32 bytes of
+/// home space are given as the convention wants.
+unsafe fn call4(f: u64, a: [u64; 4]) -> u64 {
+    let ret: u64;
+    // SAFETY: the caller vouches for the routine; registers the convention
+    // lets it change are declared clobbered.
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 0x20",
+            "call {f}",
+            "add rsp, 0x20",
+            f = in(reg) f,
+            in("rcx") a[0],
+            in("rdx") a[1],
+            in("r8") a[2],
+            in("r9") a[3],
+            in("xmm0") f64::from_bits(a[0]),
+            in("xmm1") f64::from_bits(a[1]),
+            in("xmm2") f64::from_bits(a[2]),
+            in("xmm3") f64::from_bits(a[3]),
+            lateout("rax") ret,
+            clobber_abi("win64"),
+        );
+    }
+    ret
+}
+
+/// The pending call, on the title's thread at the safe point.
+unsafe fn run_call() {
     let routine = TP_ROUTINE.load(Ordering::Acquire);
-    let entity = TP_ENTITY.load(Ordering::Acquire);
-    if routine == 0 || entity == 0 {
+    if routine == 0 {
         return;
     }
     let pos = World(TP_POS.each_ref().map(|a| a.load(Ordering::Acquire)));
-    // SAFETY: the routine was named by the command (an address the user
-    // found for their own copy of the title); the position outlives the call.
-    unsafe {
-        let place: PlaceRoutine = std::mem::transmute(routine as usize);
-        place(entity, &pos, 0, 1, 1, 0, 1, 0, 0, 0, 1);
-        TP_TID.store(GetCurrentThreadId(), Ordering::Relaxed);
+    if CALL_PLAIN.load(Ordering::Acquire) {
+        let args = CALL_ARGS.each_ref().map(|a| match a.load(Ordering::Acquire) {
+            POS_ARG => &pos as *const World as u64,
+            v => v,
+        });
+        // SAFETY: the routine and its arguments come from the build's offsets
+        // or the `call` command; the position outlives the call.
+        let ret = unsafe { call4(routine, args) };
+        CALL_RET.store(ret, Ordering::Release);
+    } else {
+        let entity = TP_ENTITY.load(Ordering::Acquire);
+        if entity == 0 {
+            return;
+        }
+        // SAFETY: the routine was named by the offsets or the command (an
+        // address the user found for their own copy of the title); the
+        // position outlives the call.
+        unsafe {
+            let place: PlaceRoutine = std::mem::transmute(routine as usize);
+            place(entity, &pos, 0, 1, 1, 0, 1, 0, 0, 0, 1);
+        }
     }
+    // SAFETY: a plain call.
+    TP_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     TP_DONE.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -734,6 +802,7 @@ fn watching() -> bool {
 // ---------------------------------------------------------------------------
 // The worker: commands in, notes out
 
+#[derive(Clone)]
 struct Image {
     base: u64,
     size: u64,
@@ -757,8 +826,12 @@ fn find_image() -> Option<Image> {
         while ok {
             let len = e.szModule.iter().position(|&c| c == 0).unwrap_or(e.szModule.len());
             let name = String::from_utf16_lossy(&e.szModule[..len]).to_ascii_lowercase();
-            if name.starts_with("victory-image-") && best.as_ref().is_none_or(|b| u64::from(e.modBaseSize) > b.size) {
-                let build = game::build_of(name.trim_start_matches("victory-image-").trim_end_matches(".dll"));
+            // VIctory names the image `victory-image-<hash>`, Darner (its fork after the rename) `darner-image-<hash>`.
+            let prefix = ["victory-image-", "darner-image-"].into_iter().find(|p| name.starts_with(p));
+            if let Some(prefix) = prefix
+                && best.as_ref().is_none_or(|b| u64::from(e.modBaseSize) > b.size)
+            {
+                let build = game::build_of(name.trim_start_matches(prefix).trim_end_matches(".dll"));
                 best = Some(Image { base: e.modBaseAddr as u64, size: u64::from(e.modBaseSize), build });
             }
             ok = Module32NextW(snap, &mut e) != 0;
@@ -769,6 +842,10 @@ fn find_image() -> Option<Image> {
 }
 
 pub(crate) fn home() -> PathBuf {
+    // Darner with DARNER_HOME (its folder moved out of AppData): the probe folder beside its mods.
+    if let Some(home) = std::env::var_os("DARNER_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("probe");
+    }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("victory").join("probe")
 }
@@ -802,12 +879,13 @@ fn show(img: &Image, a: u64) -> String {
     format!("{a:#x}")
 }
 
-fn parse_addr(img: &Image, text: &str) -> Option<u64> {
-    let t = text.trim();
-    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    match t.strip_prefix("img+") {
-        Some(off) => hex(off).map(|o| img.base + o),
-        None => hex(t),
+/// An address as `mod.cfg` reads one, pointer chains included (`img+0x...->0x10`).
+/// An address as `mod.cfg` writes them, also from the player (`player+`,
+/// `object+`) as the trainer last found it.
+pub(crate) fn parse_addr(img: &Image, text: &str) -> Option<u64> {
+    match game::snapshot() {
+        Some(s) => s.address(text),
+        None => game::parse(img.base, text),
     }
 }
 
@@ -1094,6 +1172,44 @@ fn run(img: &Image, log: &mut Log, line: &str) {
                 log.line(&format!("status: {} ({why})", s.state_line()));
             }
         }
+        ["scan" | "rescan" | "ptrs" | "dump", ..] => scan::command(img, log, w.as_slice()),
+        ["stamina" | "ammo" | "knockdown", on @ ("on" | "off")] => match keep_toggle(w[0], *on == "on") {
+            Ok(t) => tell(log, &t),
+            Err(why) => tell(log, &Msg::fill(["Can't: {0}", "No: {0}", "Não: {0}"], &[&why])),
+        },
+        ["money"] => match money(None) {
+            Ok(t) | Err(t) => tell(log, &t),
+        },
+        ["money", "add", n] => match n.replace(['.', '_'], "").parse::<i64>() {
+            Ok(n) => match money(Some(n)) {
+                Ok(t) => tell(log, &t),
+                Err(why) => tell(log, &Msg::fill(["Can't: {0}", "No: {0}", "Não: {0}"], &[&why])),
+            },
+            Err(_) => log.line("money add <amount>"),
+        },
+        [which @ ("weapons" | "vehicles")] => {
+            let l = if *which == "weapons" { features::List::Weapons } else { features::List::Vehicles };
+            match game::snapshot().ok_or_else(|| Msg::plain("no state yet")).and_then(|s| entries(&s, l)) {
+                Ok(e) => {
+                    log.line(&format!("{which}: {} in the title's list", e.len()));
+                    for x in &e {
+                        log.line(&format!("  {:#010x} {}", x.hash, x.name.as_deref().unwrap_or("")));
+                    }
+                }
+                Err(why) => tell(log, &Msg::fill(["Can't: {0}", "No: {0}", "Não: {0}"], &[&why])),
+            }
+        }
+        ["weapon", how @ ("give" | "equip"), rest @ ..] if !rest.is_empty() => match weapon(*how == "give", &rest.join(" ")) {
+            Ok(t) => tell(log, &t),
+            Err(why) => tell(log, &Msg::fill(["Can't: {0}", "No: {0}", "Não: {0}"], &[&why])),
+        },
+        ["spawn", rest @ ..] if !rest.is_empty() => match spawn(&rest.join(" ")) {
+            Ok(t) => tell(log, &t),
+            Err(why) => tell(log, &Msg::fill(["Can't: {0}", "No: {0}", "Não: {0}"], &[&why])),
+        },
+        ["call", routine, args @ ..] => match call_command(img, routine, &args.join(" ")) {
+            Ok(t) | Err(t) => log.line(&t),
+        },
         ["reload"] => {
             game::with(|s| {
                 let held = s.held;
@@ -1112,24 +1228,65 @@ fn run(img: &Image, log: &mut Log, line: &str) {
 /// Calls the title's placing routine for `entity` on one of its threads, at
 /// the execute breakpoint `safe`. The thread and debug register used, or why not.
 fn place(routine: u64, entity: u64, v: [f32; 3], safe: u64) -> Result<(u32, usize), String> {
-    // One at a time: the menu's, mod.txt's and a plan's teleports share the statics.
+    call_at_safe_point(safe, || {
+        CALL_PLAIN.store(false, Ordering::Release);
+        TP_ROUTINE.store(routine, Ordering::Release);
+        TP_ENTITY.store(entity, Ordering::Release);
+        for (a, w) in TP_POS.iter().zip(world(v)) {
+            a.store(w, Ordering::Release);
+        }
+    })
+}
+
+/// Calls `routine` with four arguments on one of the title's threads, at the
+/// execute breakpoint `safe` (`pos`: the world position a [`POS_ARG`]
+/// argument points at). What it returned, the thread and the debug
+/// register used, or why not.
+fn call_routine(routine: u64, args: [u64; 4], pos: [f32; 3], safe: u64) -> Result<(u64, u32, usize), String> {
+    let (tid, i) = call_at_safe_point(safe, || {
+        CALL_PLAIN.store(true, Ordering::Release);
+        TP_ROUTINE.store(routine, Ordering::Release);
+        for (a, v) in CALL_ARGS.iter().zip(args) {
+            a.store(v, Ordering::Release);
+        }
+        for (a, w) in TP_POS.iter().zip(world(pos)) {
+            a.store(w, Ordering::Release);
+        }
+    })?;
+    Ok((CALL_RET.load(Ordering::Acquire), tid, i))
+}
+
+/// Runs the call `set` prepared on one of the title's threads, at the
+/// execute breakpoint `safe`, in a free debug register; with none free, in
+/// one of god mode's, lent for the call (milliseconds; the breakpoint's
+/// hits meanwhile are the call's, not god mode's) and given back. The
+/// thread and debug register used, or why not.
+fn call_at_safe_point(safe: u64, set: impl FnOnce()) -> Result<(u32, usize), String> {
+    // One at a time: the menu's, mod.txt's and a plan's calls share the statics.
     let _one = PLACING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((i, slot)) = WATCHES.iter().enumerate().find(|(_, w)| w.addr.load(Ordering::Relaxed) == 0) else {
+    let free = WATCHES.iter().enumerate().find(|(_, w)| w.addr.load(Ordering::Relaxed) == 0);
+    let lent = match free {
+        Some(_) => None,
+        None => WATCHES.iter().enumerate().find(|(_, w)| w.god.load(Ordering::Relaxed) && w.addr.load(Ordering::Relaxed) != 0),
+    };
+    let Some((i, slot)) = free.or(lent) else {
         return Err("all four debug registers are in use (unwatch first)".into());
     };
+    let lent_addr = lent.map(|(_, w)| w.addr.load(Ordering::Acquire));
+    if lent_addr.is_some() {
+        slot.addr.store(0, Ordering::Release);
+        slot.god.store(false, Ordering::Release);
+    }
     if !HANDLER.swap(true, Ordering::AcqRel) {
         // SAFETY: as for `watch`.
         unsafe { AddVectoredExceptionHandler(1, Some(on_exception)) };
     }
-    TP_ROUTINE.store(routine, Ordering::Release);
-    TP_ENTITY.store(entity, Ordering::Release);
-    for (a, w) in TP_POS.iter().zip(world(v)) {
-        a.store(w, Ordering::Release);
-    }
+    set();
     let before = TP_DONE.load(Ordering::Acquire);
     TP_PENDING.store(true, Ordering::Release);
     slot.guard.store(0, Ordering::Relaxed);
     slot.notify.store(false, Ordering::Relaxed);
+    slot.trace.store(false, Ordering::Relaxed);
     slot.exec.store(true, Ordering::Relaxed);
     slot.hits.store(0, Ordering::Relaxed);
     slot.addr.store(safe, Ordering::Release);
@@ -1141,12 +1298,207 @@ fn place(routine: u64, entity: u64, v: [f32; 3], safe: u64) -> Result<(u32, usiz
     TP_PENDING.store(false, Ordering::Release);
     slot.addr.store(0, Ordering::Release);
     slot.exec.store(false, Ordering::Relaxed);
+    if let Some(a) = lent_addr {
+        slot.exec.store(true, Ordering::Relaxed);
+        slot.god.store(true, Ordering::Release);
+        slot.addr.store(a, Ordering::Release);
+    }
     apply();
     if TP_DONE.load(Ordering::Acquire) != before {
         Ok((TP_TID.load(Ordering::Relaxed), i))
     } else {
         Err("the safe point was not reached in 3 s; nothing done".into())
     }
+}
+
+// ---------------------------------------------------------------------------
+// The data features (features.rs) and the calls they need
+
+fn no_player() -> Msg {
+    Msg::new([
+        "the player is not found (be on foot in the world)",
+        "no encuentro al personaje (tiene que estar a pie en el mundo)",
+        "não encontro o personagem (tem que estar a pé no mundo)",
+    ])
+}
+
+fn on_off(on: bool) -> Msg {
+    if on { Msg::new(["on", "prendido", "ligado"]) } else { Msg::new(["off", "apagado", "desligado"]) }
+}
+
+/// `stamina|ammo|knockdown on|off`: a value kept up, or the knockdown guard.
+fn keep_toggle(what: &str, on: bool) -> Result<Msg, Msg> {
+    let s = game::snapshot().ok_or_else(|| Msg::plain("no state yet"))?;
+    let (keys, name): (&[&str], [&str; 3]) = match what {
+        "stamina" => (&["stamina"], ["Unlimited stamina", "Estamina sin límite", "Estamina sem limite"]),
+        "ammo" => (&["ammo"], ["Infinite ammo", "Munición infinita", "Munição infinita"]),
+        _ => (&["knock_flag", "knock_value"], ["Not knocked down", "Sin caídas al piso", "Sem quedas no chão"]),
+    };
+    if on {
+        if let Some(k) = keys.iter().find(|k| !s.has(k)) {
+            return Err(missing(&format!("'{k}'")));
+        }
+        if s.entity == 0 {
+            return Err(no_player());
+        }
+    }
+    game::with(|s| match what {
+        "stamina" => s.stamina.on = on,
+        "ammo" => s.ammo.on = on,
+        _ => s.knock = on,
+    });
+    Ok(Msg::fill(["{0}: {1}", "{0}: {1}", "{0}: {1}"], &[&Msg::new(name), &on_off(on)]))
+}
+
+/// `money`, `money add <n>`: the player's money, and adding to it (never
+/// past `money_max`, never below 0); checked by reading it back.
+fn money(add: Option<i64>) -> Result<Msg, Msg> {
+    let s = game::snapshot().ok_or_else(|| Msg::plain("no state yet"))?;
+    let at = s.at("money").ok_or_else(|| if s.has("money") { no_player() } else { missing("'money'") })?;
+    let ty = s.num_type("money", features::Num::I32);
+    let unreadable = || Msg::new(["the money does not read now", "el dinero no se puede leer ahora", "o dinheiro não pode ser lido agora"]);
+    let now = game::read_u32(at).ok_or_else(unreadable)?;
+    let Some(n) = add else {
+        return Ok(Msg::fill(["Money: {0}", "Dinero: {0}", "Dinheiro: {0}"], &[&Msg::plain(ty.show(now))]));
+    };
+    if let Some(why) = s.action_blocker() {
+        return Err(why);
+    }
+    let max = s.num("money_max").map_or(i64::from(i32::MAX), |m| m as i64);
+    let new = features::add_money(ty, now, n, max);
+    if !game::write(at, &new.to_le_bytes()) || game::read_u32(at) != Some(new) {
+        return Err(Msg::new(["could not write the money", "no pude escribir el dinero", "não consegui escrever o dinheiro"]));
+    }
+    Ok(Msg::fill(["Money: {0} → {1}", "Dinero: {0} → {1}", "Dinheiro: {0} → {1}"], &[&Msg::plain(ty.show(now)), &Msg::plain(ty.show(new))]))
+}
+
+/// One of the title's lists as it is now.
+pub(crate) fn entries(s: &game::State, list: features::List) -> Result<Vec<features::Entry>, Msg> {
+    if !s.has(list.key()) {
+        return Err(missing(&format!("'{}'", list.key())));
+    }
+    features::read_list(list, |k| s.at(k), |k| s.num(k)).map_err(|k| {
+        let k = Msg::plain(format!("'{k}'"));
+        Msg::fill(["{0} does not read now", "{0} no se puede leer ahora", "{0} não pode ser lido agora"], &[&k])
+    })
+}
+
+/// The four argument words of `args`, for the chosen entry's `hash`.
+fn arg_words(s: &game::State, args: &[features::Arg], hash: u32) -> [u64; 4] {
+    let yaw = s.camera_view().map_or(0.0, |v| v[0]).to_radians();
+    let mut words = [0u64; 4];
+    for (slot, a) in words.iter_mut().zip(args) {
+        *slot = match a {
+            features::Arg::Player => s.entity,
+            features::Arg::Object => s.object(),
+            features::Arg::Hash => u64::from(hash),
+            features::Arg::Pos => POS_ARG,
+            features::Arg::Heading => u64::from(yaw.to_bits()),
+            features::Arg::Word(w) => *w,
+        };
+    }
+    words
+}
+
+/// Calls one of the title's routines the offsets describe (`action`, with
+/// `<action>_args`), for `hash` and the world position `pos`.
+fn call_action(s: &game::State, action: &str, hash: u32, pos: [f32; 3]) -> Result<u64, Msg> {
+    let routine = s.at(action).ok_or_else(|| missing(&format!("'{action}'")))?;
+    let safe = s.at("safe_point").ok_or_else(|| missing("'safe_point'"))?;
+    let text = s.offsets.as_ref().and_then(|o| o.map.get(&format!("{action}_args")).cloned()).unwrap_or_default();
+    let args = features::parse_args(&text).map_err(|w| Msg::plain(format!("{action}_args: {w}")))?;
+    if args.iter().any(|a| matches!(a, features::Arg::Player | features::Arg::Object)) && s.entity == 0 {
+        return Err(no_player());
+    }
+    call_routine(routine, arg_words(s, &args, hash), pos, safe).map(|(ret, _, _)| ret).map_err(Msg::plain)
+}
+
+/// What an action on the player waits for: no cutscene, the player found
+/// and settled (as for a teleport, but the focus is not needed).
+fn ready_for_action(s: &game::State) -> Result<(), Msg> {
+    if let Some(why) = s.action_blocker() {
+        return Err(why);
+    }
+    if s.entity == 0 {
+        return Err(no_player());
+    }
+    if !matches!(s.phase, game::Phase::Ready | game::Phase::NeedMove { .. }) {
+        return Err(Msg::new([
+            "the player is spawning: wait until they stand still",
+            "el personaje está apareciendo: espera a que quede quieto",
+            "o personagem está aparecendo: espere até ele ficar parado",
+        ]));
+    }
+    Ok(())
+}
+
+/// `weapon give|equip <name|id>`: a weapon of the title's list given (with
+/// `weapon_give`, then put in hand with `weapon_equip` if the build has it),
+/// or one the player has put in hand.
+fn weapon(give: bool, words: &str) -> Result<Msg, Msg> {
+    let s = game::snapshot().ok_or_else(|| Msg::plain("no state yet"))?;
+    let action = if give { "weapon_give" } else { "weapon_equip" };
+    if !s.has(action) {
+        return Err(missing(&format!("'{action}'")));
+    }
+    ready_for_action(&s)?;
+    let list = entries(&s, features::List::Weapons)?;
+    let e = features::find(&list, words).ok_or_else(|| {
+        let w = Msg::plain(words);
+        Msg::fill(["no weapon «{0}» in the list", "no hay un arma «{0}» en la lista", "não há uma arma «{0}» na lista"], &[&w])
+    })?;
+    let here = s.pos.unwrap_or_default();
+    call_action(&s, action, e.hash, here)?;
+    if give && s.has("weapon_equip") {
+        call_action(&s, "weapon_equip", e.hash, here)?;
+    }
+    let n = Msg::plain(e.label());
+    Ok(if give {
+        Msg::fill(["Weapon «{0}» given", "Arma «{0}» entregada", "Arma «{0}» entregue"], &[&n])
+    } else {
+        Msg::fill(["Weapon «{0}» in hand", "Arma «{0}» en la mano", "Arma «{0}» na mão"], &[&n])
+    })
+}
+
+/// `spawn <name|id>`: a vehicle of the title's list made 5 m in front of the
+/// camera, with the player on foot.
+fn spawn(words: &str) -> Result<Msg, Msg> {
+    let s = game::snapshot().ok_or_else(|| Msg::plain("no state yet"))?;
+    if !s.has("vehicle_create") {
+        return Err(missing("'vehicle_create'"));
+    }
+    ready_for_action(&s)?;
+    if s.vehicle == Some(true) {
+        return Err(Msg::new([
+            "the player is in a vehicle: get out first",
+            "el personaje está en un vehículo: bájate primero",
+            "o personagem está em um veículo: saia primeiro",
+        ]));
+    }
+    let list = entries(&s, features::List::Vehicles)?;
+    let e = features::find(&list, words).ok_or_else(|| {
+        let w = Msg::plain(words);
+        Msg::fill(["no vehicle «{0}» in the list", "no hay un vehículo «{0}» en la lista", "não há um veículo «{0}» na lista"], &[&w])
+    })?;
+    let (Some(pos), Some(view)) = (s.pos, s.camera_view()) else { return Err(no_player()) };
+    call_action(&s, "vehicle_create", e.hash, features::ahead(pos, view[0], 5.0))?;
+    let n = Msg::plain(e.label());
+    Ok(Msg::fill(["Vehicle «{0}» made in front of you", "Vehículo «{0}» creado delante tuyo", "Veículo «{0}» criado na sua frente"], &[&n]))
+}
+
+/// `call <routine> [args]` (development): a routine of the title called at
+/// the safe point with up to four arguments as `<action>_args` takes them
+/// (`hash` is 0 here; `pos` is 5 m in front of the camera). Unchecked: a
+/// wrong routine or argument can end the title, as `tp` can.
+fn call_command(img: &Image, routine: &str, args: &str) -> Result<String, String> {
+    let s = game::snapshot().ok_or("no state yet")?;
+    let r = parse_addr(img, routine).ok_or_else(|| format!("not an address: {routine}"))?;
+    let safe = s.at("safe_point").ok_or("'safe_point' missing for this build")?;
+    let args = features::parse_args(args)?;
+    let yaw = s.camera_view().map_or(0.0, |v| v[0]);
+    let pos = s.pos.map(|p| features::ahead(p, yaw, 5.0)).unwrap_or_default();
+    let (ret, tid, i) = call_routine(r, arg_words(&s, &args, 0), pos, safe)?;
+    Ok(format!("call: {} returned {ret:#x} (thread {tid}, debug register {i})", show(img, r)))
 }
 
 /// A result the user should see: the log (in English), and over the game

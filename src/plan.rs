@@ -140,6 +140,12 @@ pub enum Step {
     OnFailClose(bool),
     /// Screenshots before and this many seconds after each action; None: off.
     ActionShots(Option<u32>),
+    /// Waits turn the camera back to the place's view every 12 s (`camera
+    /// hold`, the default, for measurements) or leave it to the player
+    /// (`camera free`, for a session someone plays).
+    Camera(bool),
+    /// God mode on or off (`god on|off`), as the command does.
+    God(bool),
     /// The plan's first line, if written: nothing to do.
     Start,
     /// The plan's last line: done, and the game closed.
@@ -188,6 +194,8 @@ pub fn parse_time(t: &str) -> Option<(i32, i32)> {
 /// number and what is wrong with it.
 pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, (usize, String)> {
     let mut steps = Vec::new();
+    // Windows PowerShell's `Set-Content -Encoding UTF8` starts the file with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
         let line = raw.split('#').next().unwrap_or_default().trim();
@@ -217,6 +225,10 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, (usize, String)> {
             },
             ["shot", name] => Step::Shot((*name).to_owned()),
             ["nudge"] => Step::Nudge,
+            ["camera", "hold"] => Step::Camera(true),
+            ["camera", "free"] => Step::Camera(false),
+            ["god", "on"] => Step::God(true),
+            ["god", "off"] => Step::God(false),
             ["retries", t] => match t.parse::<u32>() {
                 Ok(t) if (1..=50).contains(&t) => Step::Retries(t),
                 _ => return Err((n, format!("retries is 1 to 50: {t}"))),
@@ -233,7 +245,7 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, (usize, String)> {
             ["on-fail", "close"] => Step::OnFailClose(true),
             ["on-fail", "keep"] => Step::OnFailClose(false),
             _ => {
-                return Err((n, format!("not a step: {line} (start, freeze, hour, goto, wait, shot, nudge, retries, on-fail, action-shots, end)")));
+                return Err((n, format!("not a step: {line} (start, freeze, hour, goto, wait, shot, nudge, retries, on-fail, action-shots, camera, god, end)")));
             }
         };
         steps.push((n, step));
@@ -357,6 +369,7 @@ fn run(name: &str, steps: &[(usize, Step)], base: u64) {
     let mut want_dist: Option<f32> = None;
     let mut segment = 0usize;
     let mut action_shots: Option<u32> = None;
+    let mut hold_camera = true;
     for (i, (line, step)) in steps.iter().enumerate() {
         if STOP.load(Ordering::Acquire) {
             restore();
@@ -397,6 +410,11 @@ fn run(name: &str, steps: &[(usize, Step)], base: u64) {
                 action_shots = *after;
                 Ok(None)
             }
+            Step::Camera(hold) => {
+                hold_camera = *hold;
+                Ok(None)
+            }
+            Step::God(on) => crate::god(base, *on).map(Some),
             Step::Start => Ok(None),
             Step::End => {
                 restore();
@@ -422,14 +440,14 @@ fn run(name: &str, steps: &[(usize, Step)], base: u64) {
                 let end = Instant::now() + Duration::from_secs(u64::from(*secs));
                 let mut touched = Instant::now();
                 while Instant::now() < end && !STOP.load(Ordering::Acquire) {
-                    if touched.elapsed() >= Duration::from_secs(12) {
+                    if hold_camera && touched.elapsed() >= Duration::from_secs(12) {
                         keep_camera(view);
                         touched = Instant::now();
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let to = utc_now();
-                if let Some(v) = view {
+                if hold_camera && let Some(v) = view {
                     let _ = align_camera(v);
                 }
                 if STOP.load(Ordering::Acquire) {
@@ -664,7 +682,9 @@ pub fn nudge() -> Result<(), Msg> {
 /// stick up, Y the Y button), else as a real key press while the game has
 /// the focus.
 fn press(key: u8, ms: u64) -> Result<(), Msg> {
-    if let Some(keys) = std::env::var_os("VICTORY_KEYS_FILE").filter(|k| !k.is_empty()) {
+    // Darner's name for the same file is DARNER_KEYS_FILE.
+    let named = ["VICTORY_KEYS_FILE", "DARNER_KEYS_FILE"].into_iter().find_map(|n| std::env::var_os(n).filter(|k| !k.is_empty()));
+    if let Some(keys) = named {
         use std::io::Write as _;
         let line = format!("{} {:.1}\n", key as char, ms as f64 / 1000.0);
         let done = std::fs::OpenOptions::new().append(true).open(&keys).and_then(|mut f| f.write_all(line.as_bytes()));
@@ -731,6 +751,12 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_before_the_first_line_is_not_a_step() {
+        let steps = parse("\u{feff}# made by Set-Content\nstart\nwait 5 x\nend\n").unwrap();
+        assert_eq!(steps.first().map(|(n, s)| (*n, s.clone())), Some((2, Step::Start)));
+    }
+
+    #[test]
     fn times_take_twelve_hour_and_twenty_four_hour_forms() {
         assert_eq!(parse_time("12am"), Some((0, 0)));
         assert_eq!(parse_time("12pm"), Some((12, 0)));
@@ -774,6 +800,14 @@ mod tests {
         assert_eq!(Step::Goto("salida_casa".into()).action().as_deref(), Some("goto-salida_casa"));
         assert_eq!(Step::Hour(20, 0).action().as_deref(), Some("hour-2000"));
         assert_eq!(Step::Wait(60, None).action(), None);
+    }
+
+    #[test]
+    fn the_camera_and_god_mode_are_steps() {
+        let steps = parse("camera free\ngod on\ncamera hold\ngod off\n").expect("a plan");
+        let got: Vec<Step> = steps.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(got, [Step::Camera(false), Step::God(true), Step::Camera(true), Step::God(false)]);
+        assert!(parse("camera loose\n").is_err());
     }
 
     #[test]

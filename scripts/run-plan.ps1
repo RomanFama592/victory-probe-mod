@@ -45,10 +45,11 @@ $modLog = Join-Path $probe 'mod-log.txt'
 if (-not (Test-Path $state) -or ((Get-Date) - (Get-Item $state).LastWriteTime).TotalSeconds -gt 5) {
     throw "victory-probe-mod is not running (no fresh $state): start the game with the mod first"
 }
-$gameLog = if ($GameLog) { Get-Item -LiteralPath $GameLog } else {
+# (Not $gameLog: PowerShell names ignore case, and that is the [string] parameter.)
+$logFile = if ($GameLog) { Get-Item -LiteralPath $GameLog } else {
     Get-ChildItem (Join-Path $LogDir '*.log') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
 }
-if (-not $gameLog) { throw "no game log: give -GameLog <file> or -LogDir <folder> (looked in $LogDir)" }
+if (-not $logFile) { throw "no game log: give -GameLog <file> or -LogDir <folder> (looked in $LogDir)" }
 
 $start = @(Get-Content $modLog -Encoding UTF8).Count
 Add-Content (Join-Path $probe 'mod.txt') "plan $plan"
@@ -100,7 +101,7 @@ $cardLine = '^(\S+)\s+INFO victory_gpu::cardmeter: the card''s time per frame by
 $frames = New-Object System.Collections.Generic.List[object]
 $p95s = New-Object System.Collections.Generic.List[object]
 $cards = New-Object System.Collections.Generic.List[object]
-foreach ($l in (Get-Content $gameLog.FullName -Encoding UTF8)) {
+foreach ($l in (Get-Content $logFile.FullName -Encoding UTF8)) {
     if ($l -match $frameLine) {
         $frames.Add([pscustomobject]@{ At = [datetime]::Parse($Matches[1]).ToUniversalTime(); Fps = [double]$Matches[2]; Ms = [double]$Matches[3]
             Cpu = [double]$Matches[4]; Draws = [int]$Matches[5]; Dropped = [int]$Matches[6] })
@@ -141,7 +142,7 @@ $null = New-Item -ItemType Directory -Force $dir
 $name = 'report'
 $rows | Export-Csv (Join-Path $dir "$name.csv") -NoTypeInformation -Encoding UTF8
 $md = @("# Test plan $([IO.Path]::GetFileName($plan))", '',
-    "Game log: $($gameLog.FullName) . Medians of the layer's frame lines in each stretch, less its first $SkipSeconds s.", '',
+    "Game log: $($logFile.FullName) . Medians of the layer's frame lines in each stretch, less its first $SkipSeconds s.", '',
     "Result: $end", '',
     'CPU ms: preparing on the submitting thread. GPU ms: the card meter (time the card spends in lists, per frame).', '',
     'Camera m: its distance from the player; `!` when more than 0.5 m from the one the place was saved with (another picture of it).', '',

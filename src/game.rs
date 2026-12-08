@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::features::{Keep, Num, in_cutscene};
 use crate::home;
 use crate::text::Msg;
 
@@ -107,7 +108,7 @@ pub fn decode_health(word: u32, key_word: u32) -> f32 {
 
 /// The inverse of [`decode_health`] (for tests).
 #[cfg(test)]
-fn encode_health(v: f32, key_word: u32) -> u32 {
+pub(crate) fn encode_health(v: f32, key_word: u32) -> u32 {
     let k = key_word.rotate_right(18);
     (!v.to_bits()).rotate_right((k & 0xf) + 2).rotate_right(16) ^ k
 }
@@ -283,11 +284,13 @@ pub struct Offsets {
 }
 
 impl Offsets {
-    /// An address: `img+0x...` or `0x...`.
+    /// An address: `img+0x...`, `0x...`, or a pointer chain from one
+    /// (`img+0x...->0x10->0x48`, see [`parse`]).
     pub fn addr(&self, base: u64, k: &str) -> Option<u64> {
         parse(base, self.map.get(k)?)
     }
-    /// All addresses of a comma list.
+    /// All addresses of a comma list (alternatives, as `player`'s globals;
+    /// each may be a chain).
     pub fn addrs(&self, base: u64, k: &str) -> Vec<u64> {
         self.map.get(k).map(|v| v.split(',').filter_map(|s| parse(base, s)).collect()).unwrap_or_default()
     }
@@ -305,13 +308,49 @@ impl Offsets {
     }
 }
 
-fn parse(base: u64, s: &str) -> Option<u64> {
-    let s = s.trim();
-    let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
-    match s.strip_prefix("img+") {
-        Some(o) => hex(o).map(|o| base + o),
-        None => hex(s),
+/// An address of the process: `img+0x...`, `0x...`, or a pointer chain
+/// from one, `img+0x1234->0x10->0x48`: the first element, then for each
+/// later one the u64 read there plus that offset.
+///
+/// Why chains: what the new features need (money, ammo, the weapons) lives
+/// in objects the title allocates at each load, so only a path from one of
+/// the image's globals stays the same from run to run (`ptrs` finds them).
+/// `->` and not a comma, because a comma list already means alternatives
+/// (`player`'s three globals).
+pub(crate) fn parse(base: u64, s: &str) -> Option<u64> {
+    resolve(base, s, read_u64)
+}
+
+/// [`parse`] with the memory read by `read`, so the parsing is tested
+/// without a process. A hop through a null or unreadable pointer is no
+/// address: a chain read during a load, with an object not there yet, must
+/// not name a small number as if it were one.
+pub(crate) fn resolve(base: u64, s: &str, read: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    resolve_from(|name| (name == "img").then_some(base), s, read)
+}
+
+/// [`resolve`] with named starts: `<name>+0x...`, the name looked up by
+/// `bases` (`img`, and in [`State::at`] also `player`, the player's entity,
+/// and `object`, the player object: what the trainer's features need is
+/// mostly in those, at the same offset in every run). An unknown name, or one
+/// whose object is not there now (0), is no address.
+pub(crate) fn resolve_from(bases: impl Fn(&str) -> Option<u64>, s: &str, read: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    let hex = |t: &str| {
+        let t = t.trim();
+        u64::from_str_radix(t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t), 16).ok()
+    };
+    let mut parts = s.trim().split("->");
+    let first = parts.next()?.trim();
+    let mut at = match first.split_once('+') {
+        Some((name, o)) => bases(name.trim()).filter(|&b| b != 0)?.checked_add(hex(o)?)?,
+        None => hex(first)?,
+    };
+    for off in parts {
+        let off = hex(off)?;
+        let p = read(at).filter(|&p| p != 0)?;
+        at = p.checked_add(off)?;
     }
+    Some(at)
 }
 
 pub fn cfg_path() -> PathBuf {
@@ -549,8 +588,24 @@ pub struct State {
     pub god: bool,
     /// No fall damage is on (`nofall on`).
     pub no_fall: bool,
+    /// Stamina kept up (`stamina on`; god mode keeps it too).
+    pub stamina: Keep,
+    /// The weapon in hand's ammunition kept up (`ammo on`).
+    pub ammo: Keep,
+    /// The knockdown guard written (`knockdown on`; god mode writes it too).
+    pub knock: bool,
+    /// A cutscene is playing; None: the build has no `cutscene` key, or it
+    /// does not read now.
+    pub cutscene: Option<bool>,
     /// When the memory near the globals' object was last searched for it.
     searched: Option<Instant>,
+}
+
+impl State {
+    /// The player object last found (0: none yet).
+    pub fn object(&self) -> u64 {
+        self.object
+    }
 }
 
 // SAFETY: HWND is a handle, valid from any thread.
@@ -595,11 +650,93 @@ impl State {
             store: 0,
             god: false,
             no_fall: false,
+            stamina: Keep::default(),
+            ammo: Keep::default(),
+            knock: false,
+            cutscene: None,
         }
     }
 
     fn a(&self, k: &str) -> Option<u64> {
         self.offsets.as_ref()?.addr(self.img.0, k)
+    }
+
+    /// The address a key names, which may start at the player's entity
+    /// (`player+`) or the player object (`object+`): see [`resolve_from`].
+    pub fn at(&self, k: &str) -> Option<u64> {
+        self.address(self.offsets.as_ref()?.map.get(k)?)
+    }
+
+    /// An address written as the offsets write them, from the image or the player.
+    pub fn address(&self, text: &str) -> Option<u64> {
+        let bases = |name: &str| match name {
+            "img" => Some(self.img.0),
+            "player" => Some(self.entity),
+            "object" => Some(self.object),
+            _ => None,
+        };
+        resolve_from(bases, text, read_u64)
+    }
+
+    /// A plain number a key holds.
+    pub fn num(&self, k: &str) -> Option<u64> {
+        self.offsets.as_ref()?.num(k)
+    }
+
+    /// Whether the build's offsets have `k`.
+    pub fn has(&self, k: &str) -> bool {
+        self.offsets.as_ref().is_some_and(|o| o.map.contains_key(k))
+    }
+
+    /// How the value at `k` is kept.
+    pub fn num_type(&self, k: &str, default: Num) -> Num {
+        self.offsets.as_ref().map_or(default, |o| Num::of(o, k, default))
+    }
+
+    /// The kept values, the knockdown guard and the cutscene flag, every
+    /// tick, while the player is found. Only data: no debug register.
+    fn keep_values(&mut self) {
+        for (key, god) in [("stamina", true), ("ammo", false)] {
+            let ty = self.num_type(key, if key == "stamina" { Num::F32 } else { Num::I32 });
+            let low = self.offsets.as_ref().and_then(|o| o.map.get(&format!("{key}_keep"))).is_some_and(|v| v.trim() == "low");
+            let at = self.at(key);
+            let now = at.and_then(read_u32);
+            let keep = if key == "stamina" { &mut self.stamina } else { &mut self.ammo };
+            let was = keep.on;
+            keep.on = was || (god && self.god);
+            if let (Some(at), Some(now)) = (at, now)
+                && let Some(back) = keep.step(ty, low, at, now)
+            {
+                write(at, &back.to_le_bytes());
+            }
+            keep.on = was;
+        }
+        if (self.knock || self.god)
+            && let (Some(at), Some(v)) = (self.at("knock_flag"), self.num("knock_value"))
+            && read_u32(at) != Some(v as u32)
+        {
+            write(at, &(v as u32).to_le_bytes());
+        }
+    }
+
+    fn read_cutscene(&mut self) {
+        self.cutscene = self.at("cutscene").and_then(read_u32).map(|w| {
+            let mask = self.num("cutscene_mask").map_or(u32::MAX, |m| m as u32);
+            in_cutscene(w, mask, self.num("cutscene_value").map(|v| v as u32))
+        });
+    }
+
+    /// Why an action that changes the world (a teleport, money, a weapon, a
+    /// vehicle) waits now; None: it can go. God mode and the kept values do
+    /// not wait: they only undo what happens to the player.
+    pub fn action_blocker(&self) -> Option<Msg> {
+        (self.cutscene == Some(true)).then(|| {
+            Msg::new([
+                "a cutscene is playing: wait until it ends",
+                "hay una cinemática: espera a que termine",
+                "há uma cena em andamento: espere terminar",
+            ])
+        })
     }
 
     /// The type bits of the entity in the object's entity field.
@@ -737,6 +874,7 @@ impl State {
             (Some(h), Some(m)) if h < 24 && m < 60 => Some((h as i32, m as i32)),
             _ => None,
         };
+        self.read_cutscene();
         let now = Instant::now();
         let obj = self.find_object();
         let player_type = self.offsets.as_ref().and_then(|o| o.num("entity_handle_type"));
@@ -762,6 +900,7 @@ impl State {
             self.store = store;
         }
         self.respawns_seen = respawns;
+        self.keep_values();
         if fresh {
             self.phase = Phase::Settling { since: now, still: now, last: pos };
             return;
@@ -792,6 +931,9 @@ impl State {
 
     /// Why a teleport cannot run now, in the user's words; None: it can.
     pub fn teleport_blocker(&self, focus_needed: bool) -> Option<Msg> {
+        if let Some(why) = self.action_blocker() {
+            return Some(why);
+        }
         if self.phase != Phase::NoOffsets && self.vehicle == Some(true) {
             return Some(Msg::new([
                 "the player is in a vehicle: get out first",
@@ -886,8 +1028,13 @@ impl State {
             Phase::NeedMove { .. } => "need-move",
             Phase::Ready => "ready",
         };
+        let flag = |b: Option<bool>| match b {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
         format!(
-            "build={} phase={phase} focus={} pos={pos} clock={clock} held={} respawns={} vehicle={} plan={} god={} nofall={}",
+            "build={} phase={phase} focus={} pos={pos} clock={clock} held={} respawns={} vehicle={} plan={} god={} nofall={} stamina={} ammo={} knock={} cutscene={}",
             self.build,
             u8::from(has_focus(self.game)),
             u8::from(self.held.is_some()),
@@ -899,7 +1046,11 @@ impl State {
             },
             crate::plan::status_word(),
             u8::from(self.god),
-            u8::from(self.no_fall)
+            u8::from(self.no_fall),
+            u8::from(self.stamina.on || (self.god && self.has("stamina"))),
+            u8::from(self.ammo.on),
+            u8::from(self.knock || (self.god && self.has("knock_flag"))),
+            flag(self.cutscene)
         )
     }
 }
@@ -943,6 +1094,74 @@ mod tests {
             assert!(o.addr(0x1000, "place").is_some_and(|a| a > 0x1000));
             assert_eq!(o.addrs(0x1000, "player").len(), 3);
         }
+    }
+
+    /// A fake memory: u64 words at addresses.
+    fn words(w: &[(u64, u64)]) -> impl Fn(u64) -> Option<u64> + '_ {
+        |a| w.iter().find(|(at, _)| *at == a).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn plain_addresses_read_no_memory() {
+        let none = |_| -> Option<u64> { panic!("a plain address reads nothing") };
+        assert_eq!(resolve(0x1000, "img+0x10", none), Some(0x1010));
+        assert_eq!(resolve(0x1000, " 0x2000 ", none), Some(0x2000));
+        assert_eq!(resolve(0x1000, "2000", none), Some(0x2000));
+        assert_eq!(resolve(0x1000, "", none), None);
+        assert_eq!(resolve(0x1000, "img+", none), None);
+        assert_eq!(resolve(0x1000, "img+0xzz", none), None);
+    }
+
+    #[test]
+    fn pointer_chains_read_each_hop() {
+        let mem = [(0x1234 + 0x1000, 0x5000), (0x5010, 0x9000)];
+        let read = words(&mem);
+        assert_eq!(resolve(0x1000, "img+0x1234->0x10", &read), Some(0x5010));
+        assert_eq!(resolve(0x1000, "img+0x1234->0x10->0x48", &read), Some(0x9048));
+        assert_eq!(resolve(0x1000, "img+0x1234 -> 0x10 -> 0x48", &read), Some(0x9048));
+        assert_eq!(resolve(0x1000, "img+0x1234->0x0", &read), Some(0x5000));
+        // A chain from a plain address.
+        assert_eq!(resolve(0x1000, "0x5010->0x8", &read), Some(0x9008));
+    }
+
+    #[test]
+    fn a_chain_may_start_at_the_player() {
+        let mem = [(0x7000 + 0x40, 0x9000)];
+        let read = words(&mem);
+        let bases = |entity: u64| move |name: &str| match name {
+            "img" => Some(0x1000),
+            "player" => Some(entity),
+            _ => None,
+        };
+        assert_eq!(resolve_from(bases(0x7000), "player+0xc8", &read), Some(0x70c8));
+        assert_eq!(resolve_from(bases(0x7000), "player+0x40->0x10", &read), Some(0x9010));
+        assert_eq!(resolve_from(bases(0x7000), "img+0x10", &read), Some(0x1010));
+        // The player not found (0), or a name that is not a start: no address.
+        assert_eq!(resolve_from(bases(0), "player+0xc8", &read), None);
+        assert_eq!(resolve_from(bases(0x7000), "camera+0x10", &read), None);
+    }
+
+    #[test]
+    fn a_broken_chain_is_no_address() {
+        let mem = [(0x2000, 0), (0x3000, 0x4000)];
+        let read = words(&mem);
+        // A null pointer, an unreadable one, an empty or bad offset.
+        assert_eq!(resolve(0, "0x2000->0x10", &read), None);
+        assert_eq!(resolve(0, "0x2500->0x10", &read), None);
+        assert_eq!(resolve(0, "0x3000->", &read), None);
+        assert_eq!(resolve(0, "0x3000->0xq", &read), None);
+        assert_eq!(resolve(0, "0x3000->0x8->", &read), None);
+    }
+
+    #[test]
+    fn a_comma_still_means_alternatives() {
+        let o = Offsets { map: [("player".to_owned(), "img+0x10,img+0x20,0x30".to_owned())].into_iter().collect() };
+        assert_eq!(o.addrs(0x1000, "player"), vec![0x1010, 0x1020, 0x30]);
+        // A chain is one value, not three.
+        let mem = [(0x1010, 0x7000)];
+        let read = words(&mem);
+        let parts: Vec<Option<u64>> = "img+0x10->0x8,img+0x20".split(',').map(|s| resolve(0x1000, s, &read)).collect();
+        assert_eq!(parts, vec![Some(0x7008), Some(0x1020)]);
     }
 
     #[test]

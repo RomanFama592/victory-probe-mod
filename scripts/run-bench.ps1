@@ -231,7 +231,18 @@ try {
             Write-Host "in the world $(Get-Date -Format HH:mm:ss); running the plan" -ForegroundColor Green
             $planArgs = @('-NoProfile', '-File', (Join-Path $here 'run-plan.ps1'), '-Plan', $plan, '-SkipSeconds', $SkipSeconds)
             if ($runLog) { $planArgs += '-GameLog', $runLog }
-            $lines = & powershell @planArgs 2>&1
+            # The plan's errors are its report's, not the bench's: under 'Stop' the first line the child
+            # writes to stderr would end the bench and hide the rest of the message. All of it is kept.
+            $ErrorActionPreference = 'Continue'
+            $lines = @(& powershell @planArgs 2>&1 | ForEach-Object { "$_" })
+            $planCode = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            $lines | Set-Content (Join-Path $out "plan-$name-$rep.out") -Encoding UTF8
+            if ($planCode -and -not ($lines -match 'plan: (done|failed|stopped)')) {
+                $err = @($lines | Where-Object { $_ -match 'Exception|error|no se puede|cannot' } | Select-Object -First 3) -join ' '
+                $note = ("run-plan.ps1 failed (exit $planCode): $err (all of it in plan-$name-$rep.out)").Trim()
+                Write-Host $note -ForegroundColor Red
+            }
             $lines | Where-Object { $_ -match '^\s+(plan: (done|failed|stopped)|Test plan not run)' } | ForEach-Object { Write-Host $_ }
             $report = ($lines | Where-Object { $_ -match '^report: (.*)$' } | ForEach-Object { $Matches[1] } | Select-Object -Last 1)
             $result = ($lines | Where-Object { $_ -match 'plan: (done|failed|stopped)' } | Select-Object -Last 1)

@@ -1,0 +1,12 @@
+# A session someone plays (memory research, trying the trainer): god mode on, the camera left to the player,
+# 15 minutes at the military base, then the game closes.
+start
+retries 5
+on-fail close
+freeze on
+hour 1pm
+goto base_militar
+god on
+camera free
+wait 900 juego
+end

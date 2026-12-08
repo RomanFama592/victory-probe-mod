@@ -185,6 +185,13 @@ same commands.
 | `god on` / `god off` | god mode: no damage to the player, a fall that kills included ([God mode](#god-mode)) / off |
 | `nofall on` / `nofall off` | no damage from falls only; any other damage still hurts ([God mode](#god-mode)) / off |
 | `health` | writes the player's health to the log, segment by segment |
+| `stamina on` / `stamina off` | stamina never runs down (god mode does this too); needs `stamina` ([Data features](#data-features)) |
+| `ammo on` / `ammo off` | the weapon in hand never runs out; needs `ammo` |
+| `knockdown on` / `knockdown off` | nothing knocks the player down (god mode does this too); needs `knock_flag` and `knock_value` |
+| `money` / `money add <n>` | writes the player's money to the log / adds n (never past `money_max`, never below 0); needs `money` |
+| `weapons` / `vehicles` | writes the title's own list to the log, each entry's id and name; needs `weapon_table` / `vehicle_table` |
+| `weapon give <name or id>` / `weapon equip <name or id>` | gives a weapon of the list and puts it in hand / puts one the player has in hand; needs `weapon_give` / `weapon_equip` |
+| `spawn <name or id>` | makes a vehicle of the list 5 m in front of the camera, with the player on foot; needs `vehicle_create` |
 | `status` | writes the state and what blocks a teleport to the log |
 | `reload` | reads `mod.cfg` and `spots.cfg` again |
 | `plan <file>` | checks a test plan and runs it ([Test plans](#test-plans)) |
@@ -196,7 +203,7 @@ the menu's language.
 `state.txt` is rewritten every second as one line:
 
 ```
-build=b99f876b74d4a77f phase=ready focus=1 pos=-2354.16 -5523.75 7.02 clock=14:45 held=0 respawns=2 vehicle=0 plan=idle
+build=b99f876b74d4a77f phase=ready focus=1 pos=-2354.16 -5523.75 7.02 clock=14:45 held=0 respawns=2 vehicle=0 plan=idle god=0 nofall=0 stamina=0 ammo=0 knock=0 cutscene=-
 ```
 
 - `focus=1`: the game window is in front.
@@ -204,6 +211,11 @@ build=b99f876b74d4a77f phase=ready focus=1 pos=-2354.16 -5523.75 7.02 clock=14:4
 - `respawns`: calls of the respawn routine so far.
 - `vehicle`: `1` in a vehicle, `0` on foot, `-` unknown.
 - `plan`: `idle`, `running:<step>/<steps>`, `done`, `failed` or `stopped`.
+- `god`, `nofall`, `stamina`, `ammo`, `knock`: `1` while each is on
+  (`stamina` and `knock` also with god mode, when the build has their keys).
+- `cutscene`: `1` while a cutscene plays, `0` when not, `-` when the
+  build has no `cutscene` key. While it is `1`, teleports, money, weapons
+  and vehicles wait; god mode and the kept values go on.
 
 `hour` takes `13`, `13:30`, `1pm`, `1:30 pm` or `12am` (midnight).
 
@@ -290,6 +302,8 @@ end
 | `retries <n>` | how many times each teleport is tried (1 to 50; 5 if not said) |
 | `on-fail close` / `on-fail keep` | when the plan gives up: close the game (the default) / leave it running |
 | `action-shots on [seconds]` / `action-shots off` | a screenshot just before each action and this many seconds after it (5 if not said) / none (the default) |
+| `camera hold` / `camera free` | waits turn the camera back to the place's view every 12 s, so screenshots compare (the default) / waits leave the camera alone, for a session someone plays |
+| `god on` / `god off` | god mode, as the command (a session someone plays starts with it) |
 | `end` | optional, the last line: the plan is done and the game is closed (cleanly, as its close button does) |
 
 `#` starts a comment.
@@ -555,6 +569,95 @@ The DLL also has the tools these offsets were found with, as commands:
   everything given and nothing checked.
 - `unwatch`, `stats`, `img`.
 
+Addresses in commands, as in `mod.cfg`, are `img+0x…`, `0x…`, or a pointer
+chain: `img+0x1234->0x10->0x48` reads the u64 at `img+0x1234`, adds `0x10`,
+reads the u64 there, adds `0x48`. A null or unreadable pointer on the way
+makes it no address, and whatever needs it says so. A comma still means
+alternatives (`player = img+0x…,img+0x…`), and each alternative may be a
+chain. Objects the title allocates at each load are somewhere else every
+run; the path from one of the image's globals is not, which is why
+offsets for them are chains.
+
+Searching memory, for what has no address yet (all of these use no debug
+register):
+
+- `scan <u32|i32|f32|health> <value|any> [near <address|player|object|store> <bytes>]`: searches every committed, writable
+  region of the process, 4-byte aligned, for the value. Floats match
+  within 0.01. `health` reads each place as a health segment: the word at
+  `+4` decoded with its key at `+8` (see [God mode](#god-mode)), and the
+  candidate is the segment's start. It runs on a thread of its own and
+  writes `scan: done, N candidates in X s` when it ends. At most 5 million
+  candidates are kept; a value as common as 0 or 1 reaches that before the
+  end of memory, and the log says so. With `near`, only the memory that
+  many bytes either side of the address is searched; `player`, `object`
+  and `store` are the player's entity, the player object and its health
+  store as the trainer last found them. `any` keeps every place there with
+  what it holds now (it needs `near`), for values whose number you do not
+  know, such as stamina: narrow them down with `rescan less` while it runs
+  down, `more` while it fills, `unchanged` while it stays.
+- `call <routine> [args]`: calls one of the title's routines at the safe
+  point with up to four arguments written as `<action>_args` takes them
+  (below), and writes what it returned. Unchecked: a wrong routine or
+  argument can end the title, as `tp` can. For trying a routine before
+  writing it into `mod.cfg`.
+- `rescan = <v>` (or just `rescan <v>`), `rescan changed`, `rescan
+  unchanged`, `rescan less`, `rescan more`: reads the last candidates again
+  and keeps those that pass. Change the value in the game between rescans
+  (spend money, fire a shot, take a hit).
+- `scan list [n]`: the first n candidates (32 if not said), each with its
+  value now and the value last read.
+- `scan stop`: ends a running scan, rescan or `ptrs` (a stopped rescan
+  keeps the old list).
+- `ptrs <address> [depth N] [range R]`: pointer paths from the image's
+  writable globals to the address, shortest first, up to 32, written as
+  chains that go into `mod.cfg` as they are. Each hop is a pointer plus an
+  offset of at most R (`0x400` if not said, up to `0x10000`); N hops at
+  most (3, up to 6). Each level is one pass over memory and follows at
+  most 4096 places, so it ends in seconds; the log has a line per level.
+  Run it on a few loads: a path found every time is the one to keep.
+- `dump <address> <bytes>`: 8 bytes a line, up to 4096 bytes, with what
+  each could be: the two u32 halves, the halves as floats when they look
+  like ones, a pointer into the image as `img+0x…`, other readable
+  pointers in hex.
+
+A way to find a value and keep it across runs:
+
+1. `scan i32 <money>`; spend some; `rescan = <money now>`; repeat until a
+   few candidates are left (`scan list`).
+2. Check one with `peek`, or `watch` it to see who writes it.
+3. `ptrs <candidate>`; load again, find the value again and run `ptrs`
+   again; keep a path both runs gave, under a name of our own, in the
+   build's `mod.cfg` section.
+
+Writable pages only: write-combined and uncached pages (the GPU's upload
+memory) are left out, since reading them is slow by orders of magnitude.
+
+### Data features
+
+Money, stamina, ammunition, the knockdown guard, the cutscene flag and the
+weapon and vehicle lists turn on by themselves once the build's offsets
+have their keys (`mod.cfg` or the built-in section); until then the menu
+shows them grey and says which key is missing. Addresses may start at
+`img+`, at `player+` (the player's entity) or at `object+` (the player
+object), and may be chains. A value found with `scan … any near player`
+at the same distance from the entity on every load is `player+0x…`.
+
+| Key | What it is |
+|---|---|
+| `stamina` | an f32 kept from going down (`stamina_keep = low` keeps it from going up instead) |
+| `ammo` | the ammunition of the weapon in hand, kept from going down; when the address moves (another weapon), what that one has is kept |
+| `knock_flag`, `knock_value` | a word written every tick while it is on |
+| `money`, `money_max` | the player's money; its top (2147483647 if not said) |
+| `cutscene`, `cutscene_mask`, `cutscene_value` | a word that says a cutscene plays: the bits of the mask (all if not said) equal to the value, or any of them set when no value is said |
+| `<list>_table`, `<list>_count`, `<list>_stride`, `<list>_hash`, `<list>_name` | a list of the title's, `list` being `weapon` or `vehicle`: the first entry, how many (a number, or an address holding a u32), bytes from one entry to the next, the offset of the entry's id (0 if not said), the offset of a pointer to its name (if it has one) |
+| `weapon_give`, `weapon_equip`, `vehicle_create` and each `…_args` | routines of the title, called at the safe point with up to four arguments: `player`, `object`, `hash` (the entry chosen), `pos` (a pointer to a position 5 m in front of the camera), `heading` (the camera's yaw, radians, as an f32), `f:<x>` (an f32) or a number. Each goes in both the integer and the vector register of its place, so a routine that takes floats finds them |
+| `<key>_type` | `i32`, `u32` or `f32`: how a value is kept (f32 for stamina, i32 for the rest, if not said) |
+
+Values are kept by the trainer's thread writing them back, ten times a
+second; they use no debug register. A call borrows a free debug register
+for a moment, or one of god mode's when none is free (god mode does not
+see the hits of those milliseconds).
+
 The module documentation in `src/lib.rs` and `src/game.rs` records how the
 built-in offsets were found and why each check exists.
 
@@ -719,6 +822,7 @@ The tests need no game, no GPU and no files.
 | `src/lib.rs` | the DLL's entry, the worker thread (commands, the state file, the log), the four debug registers and the exception handler, the call of the title's placing routine on one of its threads, the commands |
 | `src/game.rs` | the offsets (the built-in table and `mod.cfg`), finding the player, the phases and every check, places, the camera, the game window |
 | `src/plan.rs` | test plans: parsing, checking, running, the teleport with tries, the camera's alignment, key presses, time stamps |
+| `src/scan.rs` | memory research: `scan`, `rescan`, `ptrs`, `dump` |
 | `src/shot.rs` | screenshots to BMP |
 | `src/overlay.rs` | the menu: its windows, drawing, the keyboard hook, its settings |
 | `src/text.rs` | the three languages |

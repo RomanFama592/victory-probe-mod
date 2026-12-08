@@ -6,7 +6,9 @@ and forks such as foxhound) running the Xbox Series build of the title.
 - **The trainer** is a mod DLL the layer loads from
   `%LOCALAPPDATA%\victory\mods`: an **F4 menu** over the game (teleport to
   saved places with their camera, set and freeze the world clock, god mode,
-  no fall damage), and the same actions as commands for scripts.
+  no fall damage; money, unlimited stamina and ammunition, weapons and
+  vehicles from the title's own lists once a build's offsets have them),
+  and the same actions as commands for scripts.
 - **Test plans**: a text file of steps (clock, teleports, measured waits,
   screenshots) the DLL runs on its own, and `scripts\run-plan.ps1`, which
   turns a run into a report of frame times per stretch.
@@ -58,7 +60,7 @@ powershell -File scripts\run-bench.ps1 -Layer run -Game D:\game -Exe D:\foxhound
 
 | Path | What it is |
 |---|---|
-| `src\` | the DLL: `lib.rs` (commands, debug registers, the worker thread), `game.rs` (per-build offsets, finding the player, phases, places), `plan.rs` (test plans), `overlay.rs` (the F4 menu), `shot.rs` (screenshots), `text.rs` (English, Spanish, Portuguese) |
+| `src\` | the DLL: `lib.rs` (commands, debug registers, the worker thread), `game.rs` (per-build offsets, finding the player, phases, places), `plan.rs` (test plans), `overlay.rs` (the F4 menu), `features.rs` (money, kept values, the title's lists), `scan.rs` (memory search), `shot.rs` (screenshots), `text.rs` (English, Spanish, Portuguese) |
 | `scripts\run-plan.ps1` | runs a plan in the running game and writes `report.md` / `report.csv` |
 | `scripts\run-bench.ps1` | runs a plan on several variants, starting and closing the game for each |
 | `tandas\` | batch queues: `comun.ps1` and its settings, screenshots, telemetry, log copies, the photo and night reports, an example queue |

@@ -58,6 +58,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, MA_NOACTIVATE,
 };
 
+use crate::features;
 use crate::game::{self, State};
 use crate::text::{Msg, pick};
 
@@ -102,28 +103,78 @@ const PLACES: [(&str, [&str; 3], i32, i32); 8] = [
 const OLD_PLACES: [&str; 8] =
     ["arriba-izquierda", "arriba-centro", "arriba-derecha", "derecha-centro", "abajo-derecha", "abajo-centro", "abajo-izquierda", "izquierda-centro"];
 
-#[derive(Clone, PartialEq)]
+/// The menu's pages. The main page opens the others; Back and Esc go back to
+/// it, on the item that opened the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Page {
+    #[default]
+    Main,
+    Teleports,
+    Player,
+    Weapons,
+    Vehicles,
+    Settings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Item {
-    Spot(String),
-    Save,
+    // The main page:
+    Teleports,
     Hour,
     Freeze,
-    God,
-    NoFall,
+    Player,
+    Money,
+    Weapons,
+    Vehicles,
     Settings,
     Close,
+    // Under Teleports:
+    Spot(String),
+    Save,
+    // Under Weapons and Vehicles: an entry of the title's list (its label and id).
+    Entry(String, u32),
+    // Under Player:
+    God,
+    NoFall,
+    Ammo,
     // Under Settings:
     Place,
     Language,
+    // On every page but the main one:
     Back,
 }
+
+impl Item {
+    /// The page this item opens, if it opens one.
+    fn opens(&self) -> Option<Page> {
+        match self {
+            Item::Teleports => Some(Page::Teleports),
+            Item::Player => Some(Page::Player),
+            Item::Weapons => Some(Page::Weapons),
+            Item::Vehicles => Some(Page::Vehicles),
+            Item::Settings => Some(Page::Settings),
+            _ => None,
+        }
+    }
+}
+
+/// Rows of items shown at once; a longer page (many places) scrolls.
+const VISIBLE: usize = 14;
+
+/// The offsets key each feature still waiting for its offsets needs: until
+/// the build has it, the item stays grey and says what is missing.
+const MONEY_KEY: &str = "money";
+const AMMO_KEY: &str = "ammo";
+const WEAPONS_KEY: &str = "weapon_table";
+const VEHICLES_KEY: &str = "vehicle_table";
 
 #[derive(Default)]
 struct Ui {
     open: bool,
-    /// Showing the Settings page.
-    settings: bool,
+    page: Page,
     sel: usize,
+    /// The first item shown (the page scrolls past [`VISIBLE`] items).
+    top: usize,
     /// Typing a name for the spot being saved.
     entry: Option<String>,
     /// The spot a first Delete asked about.
@@ -133,6 +184,10 @@ struct Ui {
     key_name: &'static str,
     /// Index into [`PLACES`].
     place: usize,
+    /// Index into [`features::AMOUNTS`]: what the money item adds.
+    amount: usize,
+    /// The list the Weapons or Vehicles page shows, read from the title when it opened.
+    entries: Vec<features::Entry>,
     toast: Option<(String, Instant, Duration)>,
     font: HFONT,
     bold: HFONT,
@@ -163,17 +218,89 @@ pub fn toast(text: &str, how_long: Duration) {
     crate::TOASTS.lock().unwrap_or_else(|e| e.into_inner()).push((text.to_owned(), how_long));
 }
 
-fn items(s: &State, settings: bool) -> Vec<Item> {
-    if settings {
-        return vec![Item::Place, Item::Language, Item::Back];
+/// A page's items; the places are only on the Teleports page.
+fn page_items(page: Page, spots: impl IntoIterator<Item = String>) -> Vec<Item> {
+    match page {
+        Page::Main => vec![
+            Item::Teleports,
+            Item::Hour,
+            Item::Freeze,
+            Item::Player,
+            Item::Money,
+            Item::Weapons,
+            Item::Vehicles,
+            Item::Settings,
+            Item::Close,
+        ],
+        Page::Teleports => {
+            let mut v: Vec<Item> = spots.into_iter().map(Item::Spot).collect();
+            v.extend([Item::Save, Item::Back]);
+            v
+        }
+        Page::Player => vec![Item::God, Item::NoFall, Item::Ammo, Item::Back],
+        // The list itself is the title's, read when the page opens (see [`items`]).
+        Page::Weapons | Page::Vehicles => vec![Item::Back],
+        Page::Settings => vec![Item::Place, Item::Language, Item::Back],
     }
-    let mut v: Vec<Item> = s.spots.iter().map(|sp| Item::Spot(sp.name.clone())).collect();
-    v.extend([Item::Save, Item::Hour, Item::Freeze, Item::God, Item::NoFall, Item::Settings, Item::Close]);
-    v
 }
 
-fn page() -> bool {
-    UI.with_borrow(|u| u.settings)
+fn items(s: &State, page: Page) -> Vec<Item> {
+    match page {
+        Page::Weapons | Page::Vehicles => {
+            let mut v: Vec<Item> = UI.with_borrow(|u| u.entries.iter().map(|e| Item::Entry(e.label(), e.hash)).collect());
+            v.push(Item::Back);
+            v
+        }
+        _ => page_items(page, s.spots.iter().map(|sp| sp.name.clone())),
+    }
+}
+
+/// The list a page shows, if it shows one of the title's.
+fn page_list(page: Page) -> Option<features::List> {
+    match page {
+        Page::Weapons => Some(features::List::Weapons),
+        Page::Vehicles => Some(features::List::Vehicles),
+        _ => None,
+    }
+}
+
+fn page() -> Page {
+    UI.with_borrow(|u| u.page)
+}
+
+/// The first item to show so that `sel` is in view, moving `top` as little
+/// as it can.
+fn scroll_top(sel: usize, top: usize, len: usize, visible: usize) -> usize {
+    if len <= visible {
+        return 0;
+    }
+    let top = top.min(len - visible);
+    if sel < top {
+        sel
+    } else if sel >= top + visible {
+        sel + 1 - visible
+    } else {
+        top
+    }
+}
+
+/// Keeps the selection in view after it moved or the page changed.
+fn follow_sel(len: usize) {
+    UI.with_borrow_mut(|u| {
+        u.sel = u.sel.min(len.saturating_sub(1));
+        u.top = scroll_top(u.sel, u.top, len, VISIBLE);
+    });
+}
+
+/// Whether the build's offsets have `key`.
+fn has_key(s: &State, key: &str) -> bool {
+    s.offsets.as_ref().is_some_and(|o| o.map.contains_key(key))
+}
+
+/// "'key' missing for this build", as the worker says it.
+fn missing_key(key: &str) -> Msg {
+    let k = Msg::plain(format!("'{key}'"));
+    Msg::fill(["{0} missing for this build", "falta {0} para este build", "falta {0} para esta build"], &[&k])
 }
 
 /// The language choices, as menu.cfg keeps them: auto, then text::NAMES.
@@ -455,7 +582,8 @@ fn place_at(game: Option<HWND>, w: i32, h: i32) -> (i32, i32) {
 
 fn rows(s: &State) -> i32 {
     // Settings has one more line: who made it.
-    3 + items(s, page()).len() as i32 + 2 + i32::from(page())
+    let shown = items(s, page()).len().min(VISIBLE) as i32;
+    3 + shown + 2 + i32::from(page() == Page::Settings)
 }
 
 fn place_menu(menu: HWND) {
@@ -468,15 +596,19 @@ fn place_menu(menu: HWND) {
 
 fn open_menu(menu: HWND) {
     let Some(s) = game::snapshot() else { return };
-    let main = items(&s, false).len();
+    // It opens on the page it was closed on (after a teleport, Teleports
+    // again), except Settings.
     UI.with_borrow_mut(|u| {
         u.open = true;
-        u.settings = false;
+        if u.page == Page::Settings {
+            u.page = Page::Main;
+            u.sel = 0;
+        }
         u.entry = None;
         u.confirm = None;
         u.msg.clear();
-        u.sel = u.sel.min(main - 1);
     });
+    follow_sel(items(&s, page()).len());
     place_menu(menu);
     // SAFETY: plain calls on our own window; it never takes the focus.
     unsafe {
@@ -590,13 +722,42 @@ fn choose(menu: HWND, item: &Item, s: &State) {
             ])),
             (false, _) => queue("nofall on".into()),
         },
-        Item::Settings => {
-            UI.with_borrow_mut(|u| {
-                u.settings = true;
-                u.sel = 0;
-                u.msg.clear();
-            });
-            place_menu(menu);
+        Item::Teleports | Item::Player | Item::Weapons | Item::Vehicles | Item::Settings => {
+            if let Some(list) = item.opens().and_then(page_list) {
+                match crate::entries(s, list) {
+                    Ok(e) if e.is_empty() => return set_msg(pick(["The list is empty now", "La lista está vacía ahora", "A lista está vazia agora"])),
+                    Ok(e) => UI.with_borrow_mut(|u| u.entries = e),
+                    Err(why) => return refuse(&why),
+                }
+            }
+            if let Some(p) = item.opens() {
+                UI.with_borrow_mut(|u| {
+                    u.page = p;
+                    u.sel = 0;
+                    u.top = 0;
+                    u.confirm = None;
+                    u.msg.clear();
+                });
+                place_menu(menu);
+            }
+        }
+        Item::Money if !has_key(s, MONEY_KEY) => refuse(&missing_key(MONEY_KEY)),
+        Item::Money => match s.action_blocker() {
+            Some(why) => refuse(&why),
+            None => queue(format!("money add {}", features::AMOUNTS[UI.with_borrow(|u| u.amount)])),
+        },
+        Item::Ammo if !has_key(s, AMMO_KEY) => refuse(&missing_key(AMMO_KEY)),
+        Item::Ammo => queue(if s.ammo.on { "ammo off".into() } else { "ammo on".into() }),
+        Item::Entry(_, hash) => {
+            let (action, cmd) = if page() == Page::Vehicles { ("vehicle_create", "spawn") } else { ("weapon_give", "weapon give") };
+            if !has_key(s, action) {
+                refuse(&missing_key(action));
+            } else if let Some(why) = s.action_blocker() {
+                refuse(&why);
+            } else {
+                close_menu(menu);
+                queue(format!("{cmd} {hash:#x}"));
+            }
         }
         Item::Place => move_place(menu, 1),
         Item::Language => move_language(1),
@@ -605,15 +766,28 @@ fn choose(menu: HWND, item: &Item, s: &State) {
     }
 }
 
-/// From Settings back to the main page, on its Settings item.
+/// Where Back lands: the main page's item that opens `from`.
+fn back_to(from: Page) -> usize {
+    page_items(Page::Main, []).iter().position(|i| i.opens() == Some(from)).unwrap_or(0)
+}
+
+/// From a page back to the main one, on the item that opened it.
 fn back(menu: HWND, s: &State) {
-    let at = items(s, false).iter().position(|i| *i == Item::Settings).unwrap_or(0);
+    let at = back_to(page());
     UI.with_borrow_mut(|u| {
-        u.settings = false;
+        u.page = Page::Main;
         u.sel = at;
+        u.top = 0;
+        u.entry = None;
+        u.confirm = None;
         u.msg.clear();
     });
+    follow_sel(items(s, Page::Main).len());
     place_menu(menu);
+}
+
+fn step_amount(by: i32) {
+    UI.with_borrow_mut(|u| u.amount = (u.amount as i32 + by).rem_euclid(features::AMOUNTS.len() as i32) as usize);
 }
 
 fn step_hour(s: &State, by: i32) {
@@ -677,7 +851,7 @@ fn on_key(menu: HWND, vk: u32, shift: bool) {
         }
         return;
     }
-    if vk == u32::from(VK_ESCAPE) && page() {
+    if vk == u32::from(VK_ESCAPE) && page() != Page::Main {
         back(menu, &s);
         return;
     }
@@ -691,8 +865,16 @@ fn on_key(menu: HWND, vk: u32, shift: bool) {
     }
     let vk16 = vk as u16;
     match vk16 {
-        VK_UP => UI.with_borrow_mut(|u| u.sel = (sel + list.len() - 1) % list.len()),
-        VK_DOWN => UI.with_borrow_mut(|u| u.sel = (sel + 1) % list.len()),
+        VK_UP => {
+            UI.with_borrow_mut(|u| u.sel = (sel + list.len() - 1) % list.len());
+            follow_sel(list.len());
+        }
+        VK_DOWN => {
+            UI.with_borrow_mut(|u| u.sel = (sel + 1) % list.len());
+            follow_sel(list.len());
+        }
+        VK_LEFT if *item == Item::Money => step_amount(-1),
+        VK_RIGHT if *item == Item::Money => step_amount(1),
         VK_LEFT if *item == Item::Hour => step_hour(&s, -1),
         VK_RIGHT if *item == Item::Hour => step_hour(&s, 1),
         VK_LEFT if *item == Item::Place => move_place(menu, -1),
@@ -737,9 +919,11 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             let row = (y - PAD) / ROW - 3;
             if let Some(s) = game::snapshot() {
                 let list = items(&s, page());
-                if row >= 0 && (row as usize) < list.len() {
-                    UI.with_borrow_mut(|u| u.sel = row as usize);
-                    choose(h, &list[row as usize], &s);
+                let top = UI.with_borrow(|u| u.top);
+                let at = top + row.max(0) as usize;
+                if row >= 0 && (row as usize) < VISIBLE && at < list.len() {
+                    UI.with_borrow_mut(|u| u.sel = at);
+                    choose(h, &list[at], &s);
                     // SAFETY: plain call on our own window.
                     unsafe { InvalidateRect(h, std::ptr::null(), 0) };
                 }
@@ -819,15 +1003,42 @@ fn paint(h: HWND, is_toast: bool) {
     }
 }
 
+fn yes_no(b: bool) -> Msg {
+    if b { Msg::new(["yes", "sí", "sim"]) } else { Msg::new(["no", "no", "não"]) }
+}
+
+/// A whole number with its thousands apart: 1.000.000 in Spanish and
+/// Portuguese, 1,000,000 in English.
+fn group(n: i64) -> String {
+    group_with(n, pick([",", ".", "."]))
+}
+
+fn group_with(n: i64, sep: &str) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
 fn draw_menu(p: &mut Painter, u: &Ui, s: &State, width: i32) {
     p.y = PAD;
     let short = s.build.get(..8).unwrap_or(&s.build);
     let key = Msg::plain(u.key_name);
     let build = Msg::plain(short);
-    let title = if u.settings {
-        Msg::fill(["Trainer · Settings · build {1}", "Trainer · Configuración · build {1}", "Trainer · Configurações · build {1}"], &[&key, &build])
-    } else {
-        Msg::fill(["Trainer · {0} closes · build {1}", "Trainer · {0} cierra · build {1}", "Trainer · {0} fecha · build {1}"], &[&key, &build])
+    let title = match u.page {
+        Page::Main => Msg::fill(["Trainer · {0} closes · build {1}", "Trainer · {0} cierra · build {1}", "Trainer · {0} fecha · build {1}"], &[&key, &build]),
+        Page::Teleports => Msg::fill(["Trainer · Teleports · build {1}", "Trainer · Teleports · build {1}", "Trainer · Teleportes · build {1}"], &[&key, &build]),
+        Page::Player => Msg::fill(["Trainer · Player · build {1}", "Trainer · Jugador · build {1}", "Trainer · Jogador · build {1}"], &[&key, &build]),
+        Page::Weapons => Msg::fill(["Trainer · Weapons · build {1}", "Trainer · Armas · build {1}", "Trainer · Armas · build {1}"], &[&key, &build]),
+        Page::Vehicles => Msg::fill(["Trainer · Vehicles · build {1}", "Trainer · Vehículos · build {1}", "Trainer · Veículos · build {1}"], &[&key, &build]),
+        Page::Settings => {
+            Msg::fill(["Trainer · Settings · build {1}", "Trainer · Configuración · build {1}", "Trainer · Configurações · build {1}"], &[&key, &build])
+        }
     };
     p.text(PAD, FG, u.bold, title.local());
     p.y += ROW;
@@ -845,10 +1056,24 @@ fn draw_menu(p: &mut Painter, u: &Ui, s: &State, width: i32) {
     p.y += ROW;
     let tp_ok = blocker.is_none();
     let clock_ok = s.clock_blocker().is_none();
-    let list = items(s, u.settings);
-    for (i, item) in list.iter().enumerate() {
-        if i == u.sel.min(list.len() - 1) {
+    let list = items(s, u.page);
+    let sel = u.sel.min(list.len() - 1);
+    let top = scroll_top(sel, u.top, list.len(), VISIBLE);
+    let last = (top + VISIBLE).min(list.len());
+    for (i, item) in list.iter().enumerate().take(last).skip(top) {
+        if i == sel {
             p.fill(RECT { left: PAD / 2, top: p.y, right: width - PAD / 2, bottom: p.y + ROW }, SEL);
+        }
+        // More above or below: an arrow at the right end of the first or last row shown.
+        let more = if i == top && top > 0 {
+            "▲"
+        } else if i + 1 == last && last < list.len() {
+            "▼"
+        } else {
+            ""
+        };
+        if !more.is_empty() {
+            p.text(width - PAD - 16, DIM, u.font, more);
         }
         let (enabled, label) = match item {
             Item::Spot(n) => {
@@ -900,6 +1125,28 @@ fn draw_menu(p: &mut Painter, u: &Ui, s: &State, width: i32) {
             }
             Item::Close => (true, pick(["Close", "Cerrar", "Fechar"]).to_owned()),
             Item::Settings => (true, pick(["Settings…", "Configuración…", "Configurações…"]).to_owned()),
+            Item::Teleports => {
+                let n = Msg::plain(s.spots.len().to_string());
+                (true, Msg::fill(["Teleports… ({0} places)", "Teleports… ({0} lugares)", "Teleportes… ({0} locais)"], &[&n]).local().to_owned())
+            }
+            Item::Player => (true, pick(["Player…", "Jugador…", "Jogador…"]).to_owned()),
+            Item::Money => {
+                let n = Msg::plain(group(features::AMOUNTS[u.amount]));
+                (
+                    has_key(s, MONEY_KEY),
+                    Msg::fill(["Add money: {0}     (← →)", "Agregar dinero: {0}     (← →)", "Adicionar dinheiro: {0}     (← →)"], &[&n]).local().to_owned(),
+                )
+            }
+            Item::Entry(label, _) => {
+                let action = if u.page == Page::Vehicles { "vehicle_create" } else { "weapon_give" };
+                (has_key(s, action), label.clone())
+            }
+            Item::Weapons => (has_key(s, WEAPONS_KEY), pick(["Weapons…", "Armas…", "Armas…"]).to_owned()),
+            Item::Vehicles => (has_key(s, VEHICLES_KEY), pick(["Vehicles…", "Vehículos…", "Veículos…"]).to_owned()),
+            Item::Ammo => (
+                has_key(s, AMMO_KEY),
+                Msg::fill(["Infinite ammo: {0}", "Munición infinita: {0}", "Munição infinita: {0}"], &[&yes_no(s.ammo.on)]).local().to_owned(),
+            ),
             Item::Language => {
                 let lang = LANGUAGE_NAMES[crate::text::lang()];
                 let name = if setting("language").is_none_or(|l| l == "auto") {
@@ -914,20 +1161,20 @@ fn draw_menu(p: &mut Painter, u: &Ui, s: &State, width: i32) {
         p.text(PAD, if enabled { FG } else { DIM }, u.font, &label);
         p.y += ROW;
     }
-    if u.settings {
+    if u.page == Page::Settings {
         p.text(PAD, DIM, u.font, "victory-probe-mod · by RomanFama592 · github.com/RomanFama592");
         p.y += ROW;
     }
-    p.text(
-        PAD,
-        DIM,
-        u.font,
-        pick([
-            "↑↓ choose · Enter use · Del delete a place · Esc close",
-            "↑↓ elegir · Enter usar · Supr borrar un lugar · Esc cerrar",
-            "↑↓ escolher · Enter usar · Del apagar um local · Esc fechar",
-        ]),
-    );
+    let keys = match u.page {
+        Page::Main => ["↑↓ choose · Enter use · Esc close", "↑↓ elegir · Enter usar · Esc cerrar", "↑↓ escolher · Enter usar · Esc fechar"],
+        Page::Teleports => [
+            "↑↓ choose · Enter use · Del delete a place · Esc back",
+            "↑↓ elegir · Enter usar · Supr borrar un lugar · Esc volver",
+            "↑↓ escolher · Enter usar · Del apagar um local · Esc voltar",
+        ],
+        _ => ["↑↓ choose · Enter use · Esc back", "↑↓ elegir · Enter usar · Esc volver", "↑↓ escolher · Enter usar · Esc voltar"],
+    };
+    p.text(PAD, DIM, u.font, pick(keys));
     p.y += ROW;
     if !u.msg.is_empty() {
         p.text(PAD, WARN, u.font, &u.msg);
@@ -947,6 +1194,55 @@ mod tests {
             }
             assert_ne!((a.2, a.3), (1, 1), "the centre is not a place");
         }
+    }
+
+    #[test]
+    fn places_are_only_on_the_teleports_page() {
+        let spots = || vec!["casa".to_owned(), "avenida".to_owned()];
+        for page in [Page::Main, Page::Player, Page::Settings] {
+            assert!(!page_items(page, spots()).iter().any(|i| matches!(i, Item::Spot(_) | Item::Save)), "{page:?}");
+        }
+        let t = page_items(Page::Teleports, spots());
+        assert_eq!(t[0], Item::Spot("casa".into()));
+        assert_eq!(&t[2..], [Item::Save, Item::Back]);
+        // With no places, Save and Back are still there.
+        assert_eq!(page_items(Page::Teleports, []), [Item::Save, Item::Back]);
+    }
+
+    #[test]
+    fn every_page_but_the_main_one_ends_in_back_and_back_lands_on_its_opener() {
+        let main = page_items(Page::Main, []);
+        assert!(!main.contains(&Item::Back));
+        assert_eq!(main.last(), Some(&Item::Close));
+        for page in [Page::Teleports, Page::Player, Page::Weapons, Page::Vehicles, Page::Settings] {
+            assert_eq!(page_items(page, []).last(), Some(&Item::Back), "{page:?}");
+            assert_eq!(main[back_to(page)].opens(), Some(page));
+        }
+    }
+
+    #[test]
+    fn amounts_show_their_thousands_apart() {
+        assert_eq!(group_with(1_000_000, "."), "1.000.000");
+        assert_eq!(group_with(950, "."), "950");
+        assert_eq!(group_with(-12_345, "."), "-12.345");
+        assert_eq!(group_with(10_000, ","), "10,000");
+        assert_eq!(features::AMOUNTS.map(|a| group_with(a, ".")), ["1.000", "10.000", "100.000", "1.000.000"]);
+    }
+
+    #[test]
+    fn the_selection_stays_in_view_and_the_view_moves_little() {
+        // Short pages never scroll.
+        assert_eq!(scroll_top(5, 3, 8, 14), 0);
+        // Down past the last row shown: one row at a time.
+        assert_eq!(scroll_top(14, 0, 30, 14), 1);
+        assert_eq!(scroll_top(13, 0, 30, 14), 0);
+        // Up past the first row shown.
+        assert_eq!(scroll_top(4, 10, 30, 14), 4);
+        // Wrapping from the last item to the first, and back.
+        assert_eq!(scroll_top(0, 16, 30, 14), 0);
+        assert_eq!(scroll_top(29, 0, 30, 14), 16);
+        // A page that got shorter (a place deleted) never shows past its end.
+        assert_eq!(scroll_top(15, 20, 20, 14), 6);
     }
 
     #[test]
